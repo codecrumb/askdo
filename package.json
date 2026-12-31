@@ -1,6 +1,6 @@
 {
   "name": "@codecrumb/askdo",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Ask a quick question, or have a small task done, from any shell. One Python file, any OpenAI-compatible endpoint.",
   "keywords": ["cli", "ai", "agent", "terminal", "shell", "llm", "openai-compatible"],
   "homepage": "https://github.com/codecrumb/askdo#readme",

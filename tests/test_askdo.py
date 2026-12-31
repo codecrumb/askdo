@@ -66,7 +66,8 @@ class AskdoTest(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("ASKDO_")}
-        self.env.update(HOME=str(self.home), ASKDO_API_KEY="k", ASKDO_BASE_URL=self.url, ASKDO_MODEL="base")
+        self.env.update(HOME=str(self.home), ASKDO_API_KEY="k", ASKDO_BASE_URL=self.url, ASKDO_MODEL="base", SHELL="/bin/bash")
+        self.env.pop("ZDOTDIR", None)
 
     def bare_env(self):
         for name in ("ASKDO_API_KEY", "ASKDO_BASE_URL", "ASKDO_MODEL"):
@@ -124,6 +125,19 @@ class AskdoTest(unittest.TestCase):
         self.askdo("--reset")
         self.assertFalse(history.exists())
 
+    def test_thinking_line_is_cleared_and_never_piped(self):
+        clear = "\r\x1b[K"
+        output, _ = self.terminal("hi", replies=[text("hello")])
+        self.assertIn("thinking…", output)
+        self.assertIn(clear + "hello", output)
+        self.assertEqual(output.count(clear), 1)
+        output, _ = self.terminal("-y", "x", replies=[bash("true"), 401])
+        self.assertIn(clear + "\x1b[36m●", output)
+        self.assertIn(clear + "askdo: HTTP 401", output)
+        piped = self.askdo("hi", replies=[text("hello")]).stdout
+        self.assertNotIn("thinking", piped)
+        self.assertNotIn("\x1b", piped)
+
     def test_model_flag(self):
         self.askdo("-m", "other", "hi", replies=[text("ok")])
         self.assertEqual(self.server.seen[-1][0]["model"], "other")
@@ -166,9 +180,29 @@ class AskdoTest(unittest.TestCase):
     def test_answer_yes_is_for_one_command(self):
         one, two = self.home / "one", self.home / "two"
         self.terminal("x", replies=[bash(f"touch '{one}'", f"touch '{two}'"), text("ok")],
-                      answers=[(ASK, "y"), (ASK, "")])
+                      answers=[(ASK, "y"), (ASK, "n")])
         self.assertTrue(one.exists())
         self.assertFalse(two.exists())
+
+    def test_enter_runs_unless_configured(self):
+        mark = self.home / "ran"
+        self.env["ASKDO_ENTER"] = "no"
+        self.terminal("x", replies=[bash(f"touch '{mark}'"), text("ok")], answers=[(ASK, "")])
+        self.assertFalse(mark.exists())
+        del self.env["ASKDO_ENTER"]
+        self.terminal("x", replies=[bash(f"touch '{mark}'"), text("ok")], answers=[(ASK, "")])
+        self.assertTrue(mark.exists())
+
+    def test_end_of_input_is_not_enter(self):
+        mark = self.home / "ran"
+        self.terminal("x", replies=[bash(f"touch '{mark}'"), text("ok")], answers=[(ASK, "\x04")])
+        self.assertFalse(mark.exists())
+
+    def test_early_enter_does_not_approve(self):
+        mark = self.home / "ran"
+        self.terminal("x", replies=[bash("echo first; sleep 1"), bash(f"touch '{mark}'"), text("ok")],
+                      answers=[(ASK, "y"), ("│ first", ""), (ASK, "n")])
+        self.assertFalse(mark.exists())
 
     def test_answer_all_covers_the_rest_of_the_run_only(self):
         one, two, three = (self.home / n for n in ("one", "two", "three"))
@@ -262,6 +296,114 @@ class AskdoTest(unittest.TestCase):
         self.assertIn("HTTP 401", output)
         self.assertEqual(code, 1)
         self.assertFalse(self.config.exists())
+
+    # the > prompt
+
+    def test_prompt_keeps_one_conversation(self):
+        output, code = self.terminal(replies=[text("one"), text("two")], answers=[
+            ("> ", "what's a * file?"), ("> ", "and (this)?"), ("> ", "")])
+        self.assertEqual(code, 0, output)
+        said = [m["content"] for m in self.server.seen[-1][0]["messages"][1:]]
+        self.assertEqual(said, ["what's a * file?", "one", "and (this)?"])
+        output, _ = self.terminal("-c", replies=[text("three")], answers=[("> ", "more"), ("> ", "")])
+        self.assertIn('continuing "and (this)?" (just now)', output)
+        self.assertEqual(len(self.server.seen[-1][0]["messages"]), 6)
+
+    def test_prompt_survives_an_error(self):
+        output, code = self.terminal(replies=[401, text("fine")], answers=[
+            ("> ", "bad"), ("> ", "good"), ("> ", "")])
+        self.assertIn("HTTP 401", output)
+        self.assertEqual(code, 0, output)
+        self.assertEqual([m["content"] for m in self.server.seen[-1][0]["messages"][1:]], ["good"])
+
+    def test_prompt_answer_all_ends_with_the_question(self):
+        mark = self.home / "ran"
+        self.terminal(replies=[bash("true"), text("ok"), bash(f"touch '{mark}'"), text("ok")], answers=[
+            ("> ", "x"), (ASK, "a"), ("> ", "y"), (ASK, "n"), ("> ", "")])
+        self.assertFalse(mark.exists())
+
+    def test_pasted_lines_are_one_question(self):
+        self.terminal(replies=[text("ok")], answers=[("> ", "line one\nline two"), ("> ", "")])
+        self.assertEqual(self.server.seen[-1][0]["messages"][-1]["content"], "line one\nline two")
+
+    def test_no_text_and_no_terminal_shows_help(self):
+        result = self.askdo()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage:", result.stdout)
+
+    # context, reset, handoff, alias
+
+    def test_notes_and_agents_file_reach_the_model(self):
+        self.askdo("hi", replies=[text("ok")])
+        self.assertNotIn("Notes from the user", self.server.seen[-1][0]["messages"][0]["content"])
+        self.config.parent.mkdir(parents=True)
+        self.config.with_name("notes.md").write_text("I use zsh. " + "x" * 5000)
+        result = self.askdo("hi", replies=[text("ok")])
+        system = self.server.seen[-1][0]["messages"][0]["content"]
+        self.assertIn("I use zsh.", system)
+        self.assertLess(len(system), 5500)
+        self.assertIn("only the first", result.stdout)
+        (self.home / "AGENTS.md").write_text("rules")
+        self.server.replies[:] = [text("ok")]
+        subprocess.run([sys.executable, SCRIPT, "hi"], env=self.env, cwd=self.home,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=30)
+        self.assertIn("AGENTS.md", self.server.seen[-1][0]["messages"][0]["content"])
+
+    def test_notes_opens_the_editor(self):
+        self.env["EDITOR"] = "echo editing"
+        self.env.pop("VISUAL", None)
+        output, _ = self.terminal("-n")
+        self.assertIn(f"editing {self.config.with_name('notes.md')}", output)
+
+    def test_reset_with_text_asks_it(self):
+        self.askdo("hi", replies=[text("ok")])
+        self.askdo("-r", "new", replies=[text("ok")])
+        self.assertEqual(len(self.server.seen[-1][0]["messages"]), 2)
+        self.assertIn("forgot", self.askdo("-r").stdout)
+        self.assertIn("no conversation to continue", self.askdo("-c", "x", replies=[text("ok")]).stdout)
+
+    def test_hand_off(self):
+        tools = self.home / "bin"
+        tools.mkdir()
+        for name in ("claude", "opencode", "hermes", "codex"):
+            (tools / name).write_text('#!/bin/sh\nprintf "[%s]" "$@"\n')
+            (tools / name).chmod(0o755)
+        self.env["PATH"] = f"{tools}:{self.env['PATH']}"
+        self.assertIn("no conversation", self.askdo("--to", "claude").stdout)
+        self.askdo("-y", "list it", replies=[bash("echo found"), text("one file")])
+        file = self.home / ".local/state/askdo/handoff/conversation.md"
+        for name in ("claude", "opencode", "hermes", "codex"):
+            output, code = self.terminal("-t", name, "fix it")
+            self.assertEqual(code, 0, output)
+            self.assertIn("Now: fix it]", output)
+            self.assertIn(str(file), output)
+        saved = file.read_text()
+        for part in ("list it", "echo found", "[exit code 0]", "one file"):
+            self.assertIn(part, saved)
+        self.assertNotIn("You are `askdo`", saved)
+        self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
+        self.assertIn("needs one of", self.askdo("--to", "vim").stdout)
+
+    def test_alias_is_added_once_and_only_for_zsh(self):
+        rc = self.home / ".zshrc"
+        self.askdo("--alias")
+        self.assertFalse(rc.exists())
+        self.env["SHELL"] = "/bin/zsh"
+        rc.write_text("export A=1")
+        self.askdo("--alias")
+        self.askdo("--alias")
+        saved = rc.read_text()
+        self.assertTrue(saved.startswith("export A=1\n"))
+        self.assertEqual(saved.count("alias askdo='noglob askdo'"), 1)
+
+    def test_setup_asks_before_adding_the_alias(self):
+        self.bare_env()
+        self.env["SHELL"] = "/bin/zsh"
+        first = [("Endpoint", self.url), ("API key", "k"), ("Model", "m1")]
+        self.terminal("--setup", replies=[text("ready")], answers=first + [("Add an alias", "")])
+        self.assertFalse((self.home / ".zshrc").exists())
+        self.terminal("--setup", replies=[text("ready")], answers=first + [("Add an alias", "y")])
+        self.assertIn("noglob", (self.home / ".zshrc").read_text())
 
     # packaging
 
