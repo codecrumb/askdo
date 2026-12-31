@@ -30,6 +30,11 @@ def bash(*commands, **more):
         for i, command in enumerate(commands)]}, "finish_reason": "tool_calls"}]}]
 
 
+def call(name, **arguments):
+    return [{"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c0", "function": {
+        "name": name, "arguments": json.dumps(arguments)}}]}, "finish_reason": "tool_calls"}]}]
+
+
 def claude(*blocks, stop="end_turn"):
     """Anthropic events. A block is text, ("think", text, signature) or ("bash", id, command)."""
     events = [{"type": "message_start", "message": {}}]
@@ -78,12 +83,19 @@ class Handler(BaseHTTPRequestHandler):
         self.server.paths.append(self.path)
         self.server.headers = dict(self.headers)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.startswith("/tavily"):
+            self.server.web.append((self.path, body, dict(self.headers)))
+            status, reply = self.server.web_reply
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps(reply).encode())
+            return
         self.server.seen.append((body, self.headers["Authorization"]))
         reply = self.server.replies.pop(0)
         if isinstance(reply, int):
             self.send_response(reply)
             self.end_headers()
-            self.wfile.write(b"no such key")
+            self.wfile.write(b"<html><title>Blocked</title><p>long" if reply == 403 else b"no such key")
             return
         self.send_response(200)
         self.end_headers()
@@ -107,13 +119,15 @@ class AskdoTest(unittest.TestCase):
         self.providers = self.config.with_name("providers.json")
         self.server = HTTPServer(("127.0.0.1", 0), Handler)
         self.server.seen, self.server.replies = [], []
+        self.server.web, self.server.web_reply = [], (200, {"results": []})
         self.server.paths, self.server.lists, self.server.models = [], [], 404
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("ASKDO_")}
-        self.env.update(HOME=str(self.home), ASKDO_API_KEY="k", ASKDO_BASE_URL=self.url, ASKDO_MODEL="base", SHELL="/bin/bash")
+        self.env.update(HOME=str(self.home), ASKDO_API_KEY="k", ASKDO_BASE_URL=self.url, ASKDO_MODEL="base", SHELL="/bin/bash",
+                        ASKDO_TAVILY_URL=self.url + "/tavily")
         self.env.pop("ZDOTDIR", None)
 
     def bare_env(self):
@@ -285,6 +299,165 @@ class AskdoTest(unittest.TestCase):
         result = self.askdo("x", replies=[bash("echo \x1b[2K"), text("ok")])
         self.assertNotIn("\x1b[2K", result.stdout)
 
+    def test_workdir_is_used_and_shown(self):
+        folder = self.home / "sub"
+        folder.mkdir()
+        result = self.askdo("-y", "x", replies=[bash("pwd", workdir=str(folder)), text("ok")])
+        self.assertIn(str(folder.resolve()), self.tool_results()[0])
+        self.assertIn("(in ~/sub) $ pwd", result.stdout)
+        self.askdo("-y", "x", replies=[bash("pwd", workdir=str(self.home / "none")), text("ok")])
+        self.assertIn("there is no directory", self.tool_results()[0])
+
+    # files
+
+    def test_write_shows_the_file_and_asks(self):
+        file = self.home / "new/page.html"
+        make = call("write", filePath=str(file), content="<p>\nhello\n")   # the name OpenCode uses
+        output, _ = self.terminal("x", replies=[make, text("ok")], answers=[(ASK, "n")])
+        self.assertIn("(new file, 2 lines)", output)
+        self.assertIn("+hello", output)
+        self.assertFalse(file.parent.exists())
+        self.assertIn("declined this write", self.tool_results()[0])
+        self.assertIn("no terminal", self.askdo("x", replies=[make, text("ok")]).stdout)
+        self.assertFalse(file.exists())
+        self.terminal("x", replies=[make, text("ok")], answers=[(ASK, "y")])
+        self.assertEqual(file.read_text(), "<p>\nhello\n")
+
+    def test_overwrite_shows_what_changes_and_keeps_the_mode(self):
+        file = self.home / "run.sh"
+        file.write_text("one\ntwo\n")
+        file.chmod(0o755)
+        link = self.home / "link"
+        link.symlink_to(file)
+        result = self.askdo("-y", "x", replies=[call("write", file_path=str(link), content="one\nthree\n"), text("ok")])
+        self.assertIn("write ~/run.sh (replaces the file", result.stdout)
+        self.assertIn("-two", result.stdout)
+        self.assertIn("+three", result.stdout)
+        self.assertEqual(file.read_text(), "one\nthree\n")
+        self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o755)
+        self.assertTrue(link.is_symlink())
+
+    def test_long_change_says_what_is_hidden(self):
+        result = self.askdo("-y", "x", replies=[
+            call("write", file_path=str(self.home / "f"), content="line\n" * 100), text("ok")])
+        self.assertIn("40 more lines, not shown", result.stdout)
+
+    def test_file_changed_while_asking_is_not_overwritten(self):
+        file = self.home / "f"
+        file.write_text("old")
+        class Late(str):   # changes the file at the moment the answer is typed
+            def __add__(self, other):
+                file.write_text("mine")
+                return str(self) + other
+        self.terminal("x", replies=[call("write", file_path=str(file), content="new"), text("ok")],
+                      answers=[(ASK, Late("y"))])
+        self.assertEqual(file.read_text(), "mine")
+        self.assertIn("changed in the meantime", self.tool_results()[0])
+
+    def test_edit(self):
+        file = self.home / "f"
+        file.write_bytes(b"a\r\nb\r\na\r\n")
+        def edit(old, new, **more):
+            self.askdo("-y", "x", replies=[
+                call("edit", file_path=str(file), old_string=old, new_string=new, **more), text("ok")])
+            return self.tool_results()[0]
+        self.assertIn("2 times", edit("a", "z"))
+        self.assertIn("is not in", edit("missing", "z"))
+        self.assertIn("is not in", edit("", "z"))
+        self.assertEqual(file.read_bytes(), b"a\r\nb\r\na\r\n")
+        self.assertIn("Saved", edit("a\nb", "a\nc"))
+        self.assertEqual(file.read_bytes(), b"a\r\nc\r\na\r\n")
+        edit("a", "z", replace_all=True)
+        self.assertEqual(file.read_bytes(), b"z\r\nc\r\nz\r\n")
+
+    def test_read(self):
+        file = self.home / "f"
+        file.write_text("".join(f"line {i}\n" for i in range(1, 5001)))
+        self.askdo("-y", "x", replies=[call("read", file_path=str(file), offset=10, limit=2), text("ok")])
+        self.assertEqual(self.tool_results()[0], "line 10\nline 11\n\n[lines 10-11 of 5000]")
+        self.askdo("-y", "x", replies=[call("read", file_path=str(file)), text("ok")])
+        self.assertLess(len(self.tool_results()[0]), 12_200)
+        self.askdo("x", replies=[call("read", file_path=str(file)), text("ok")])
+        self.assertIn("declined", self.tool_results()[0])
+        file.write_bytes(b"\xff\xfe\x00")
+        self.askdo("-y", "x", replies=[call("read", file_path=str(file)), text("ok")])
+        self.assertIn("not a UTF-8", self.tool_results()[0])
+        self.askdo("-y", "x", replies=[call("read", file_path=str(self.home)), text("ok")])
+        self.assertIn("not a regular file", self.tool_results()[0])
+
+    # web
+
+    def test_search_works_without_and_with_a_key(self):
+        self.server.web_reply = (200, {"results": [{"title": "T", "url": "https://e.com", "content": "C"}]})
+        self.askdo("-y", "x", replies=[call("web_search", query="q"), text("ok")])
+        path, body, headers = self.server.web[-1]
+        self.assertEqual((path, body["query"]), ("/tavily/search", "q"))
+        self.assertEqual(headers["X-Tavily-Access-Mode"], "keyless")
+        self.assertNotIn("Authorization", headers)   # never the model's key
+        self.assertEqual(self.tool_results()[0], "T\nhttps://e.com\nC")
+        self.env["ASKDO_TAVILY_KEY"] = "tvly-1"
+        self.askdo("-y", "x", replies=[call("web_search", query="q"), text("ok")])
+        self.assertEqual(self.server.web[-1][2]["Authorization"], "Bearer tvly-1")
+
+    def test_search_asks_first(self):
+        self.askdo("x", replies=[call("web_search", query="q"), text("ok")])
+        self.assertEqual(self.server.web, [])
+
+    def test_search_limit_points_to_a_key(self):
+        self.server.web_reply = (429, {})
+        result = self.askdo("-y", "x", replies=[call("web_search", query="q"), text("ok")])
+        self.assertIn("ASKDO_TAVILY_KEY", result.stdout)
+        self.assertIn("free limit", self.tool_results()[0])
+        self.assertIn("Do not use web_search", self.tool_results()[0])
+        self.assertNotIn("Do not use web_search", result.stdout)
+
+    def test_fetch(self):
+        self.server.web_reply = (200, {"results": [{"url": "u", "raw_content": "x" * 20_000}]})
+        self.askdo("-y", "x", replies=[call("web_fetch", url="https://e.com"), text("ok")])
+        self.assertIn("rest of the page was cut", self.tool_results()[0])
+        self.server.web_reply = (200, {"results": [], "failed_results": [{"url": "u", "error": "blocked"}]})
+        self.askdo("-y", "x", replies=[call("web_fetch", url="https://e.com"), text("ok")])
+        self.assertIn("blocked", self.tool_results()[0])
+        self.askdo("-y", "x", replies=[call("web_fetch", url="file:///etc/passwd"), text("ok")])
+        self.assertIn("must start with http", self.tool_results()[0])
+
+    def test_web_off(self):
+        self.env["ASKDO_WEB"] = "off"
+        self.askdo("-y", "x", replies=[call("web_search", query="q"), text("ok")])
+        names = [t["function"]["name"] for t in self.server.seen[-1][0]["tools"]]
+        self.assertEqual(names, ["bash", "read", "write", "edit"])
+        self.assertIn("there is no tool", self.tool_results()[0])
+        self.assertEqual(self.server.web, [])
+
+    # going on and stopping
+
+    def test_wrong_calls_are_shown_and_stop_early(self):
+        result = self.askdo("-y", "x", replies=[call("patch", a=1)] * 5)
+        self.assertIn("there is no tool 'patch'. You have: bash, read", result.stdout)
+        self.assertIn("3 tool calls in a row wrong", result.stdout)
+        self.assertEqual(len(self.server.seen), 3)
+        wrong = call("write", content="x")
+        self.askdo("-y", "x", replies=[wrong, wrong, bash("true"), wrong, wrong, text("ok")])
+        self.assertIn("write needs: file_path", self.tool_results()[0])
+        self.assertEqual(len(self.server.seen), 9)
+        self.askdo("-y", "x", replies=[bash(5), text("ok")])
+        self.assertIn("command must be of type string", self.tool_results()[0])
+
+    def test_asks_to_keep_going(self):
+        more = "keep going? [Y/n] "
+        output, _ = self.terminal("x", replies=[bash("true")] * 17 + [text("finished")],
+                                  answers=[(ASK, "a"), (more, "")])
+        self.assertIn("finished", output)
+        output, _ = self.terminal("x", replies=[bash("true")] * 17, answers=[(ASK, "a"), (more, "n")])
+        self.assertIn("stopped after 16 rounds", output)
+        self.askdo("-c", "go on", replies=[text("ok")])
+        self.assertEqual(len(self.tool_results()), 16)
+
+    def test_yes_flag_stops_at_the_limit(self):
+        output, _ = self.terminal("-y", "x", replies=[bash("true")] * 17)
+        self.assertIn("stopped after 16 rounds", output)
+        self.assertNotIn("keep going?", output)
+
     # failures
 
     def test_cut_off_reply_runs_nothing(self):
@@ -297,6 +470,7 @@ class AskdoTest(unittest.TestCase):
 
     def test_errors_are_one_line(self):
         self.assertIn("HTTP 401", self.askdo("x", replies=[401]).stdout)
+        self.assertTrue(self.askdo("x", replies=[403]).stdout.endswith(": Blocked\n"))
         self.assertNotIn("Traceback", self.askdo("x", replies=[b"data: {broken\n\n"]).stdout)
         self.env["ASKDO_BASE_URL"] = "nonsense"
         self.assertNotIn("Traceback", self.askdo("x").stdout)

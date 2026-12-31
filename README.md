@@ -13,7 +13,7 @@ $ askdo "how much space do my logs take?"
 Your logs take 212 MB.
 ```
 
-It is one Python file with no dependencies. It works with your own key and any OpenAI-compatible or Anthropic-compatible endpoint, and it asks before it runs anything. It is a quick helper, not a full coding agent.
+It is one Python file with no dependencies. It works with your own key and any OpenAI-compatible or Anthropic-compatible endpoint. It can run commands, read, write and edit files, and search the web, and it asks before each of these. It is a quick helper, not a full coding agent.
 
 ## Install
 
@@ -58,7 +58,7 @@ some-command | askdo "why does this fail?"
 | `-c`, `--continue` | continues the last conversation, from any terminal. Without it, each question starts a new one |
 | `-t`, `--to TOOL` | opens `claude`, `codex`, `hermes` or `opencode` with the last conversation. You can add a next step: `askdo -t claude "now fix it"` |
 | `-r`, `--reset` | forgets the last conversation |
-| `-y`, `--yes` | runs commands without asking first |
+| `-y`, `--yes` | does everything without asking first |
 | `-m`, `--model MODEL` | uses another model this once |
 | `-n`, `--notes` | opens your notes in your editor |
 | `--setup` | chooses or switches the provider, key and model |
@@ -66,14 +66,16 @@ some-command | askdo "why does this fail?"
 
 Options go before the text. Quote text that contains shell characters such as `'`, `?`, `;` or `$`, or use the `>` prompt.
 
-When it wants to run a command, answer:
+When it wants to run a command, open or change a file, or use the web, it shows you what and asks. For a file change you see the changed lines. Answer:
 
 | Answer | What happens |
 |---|---|
-| `y` or Enter | runs it |
-| `a` | runs it, and everything else for this question |
+| `y` or Enter | does it |
+| `a` | does it, and everything else for this question |
 | `n` | skips it |
 | anything else | skips it, and tells the model what you typed, such as `use brew instead` |
+
+After 16 rounds of work on one question it asks whether to keep going. With `-y` it stops there, and `askdo -c "keep going"` goes on.
 
 ## Settings
 
@@ -86,12 +88,18 @@ When it wants to run a command, answer:
 | `ASKDO_MODEL` | the model name |
 | `ASKDO_API` | what the endpoint speaks: `openai` (default), `openai-responses` or `anthropic` |
 | `ASKDO_EXTRA` | extra JSON to add to each request, such as `{"max_tokens": 32000}` |
-| `ASKDO_TOOLS=off` | answers only, never offers to run commands |
-| `ASKDO_ENTER=no` | Enter skips a command instead of running it |
+| `ASKDO_TOOLS=off` | answers only: no commands, files or web |
+| `ASKDO_WEB=off` | no web search or web pages |
+| `ASKDO_TAVILY_KEY` | your own Tavily key, see below |
+| `ASKDO_ENTER=no` | Enter means no instead of yes |
 
 `openai` is Chat Completions, which most providers speak. Newer OpenAI models only use tools through `openai-responses`, so `--setup` picks that for OpenAI.
 
 `--setup` also keeps every provider you set up, with its key, in `~/.config/askdo/providers.json`, readable only by you. A key is only ever sent to its own endpoint.
+
+## Web
+
+askdo searches and reads web pages through [Tavily](https://tavily.com). It works without a key, up to a free limit that is sometimes used up. If you see that often, get a free key at [app.tavily.com](https://app.tavily.com) and add `ASKDO_TAVILY_KEY=...` to `~/.config/askdo/config`.
 
 ## Notes
 
@@ -102,8 +110,10 @@ If the current directory has an `AGENTS.md`, askdo is told to read it before wor
 ## Safety
 
 - Commands run as you, with no sandbox. Read them before you press Enter.
-- `-y` and `a` let the model run anything you could. Be careful when it reads files, web pages or piped text you don't trust, because they can contain instructions aimed at the model.
-- Your question, your notes, the current directory, your OS version, piped input and command output are sent to the endpoint you chose.
+- Long file changes are shown only in part, and askdo says how many lines are hidden.
+- `-y` and `a` let the model do anything you could. Be careful when it reads files, web pages or piped text you don't trust, because they can contain instructions aimed at the model.
+- Your question, your notes, the current directory, your OS version, piped input, command output and the files it reads are sent to the endpoint you chose.
+- Web searches and the addresses of pages it opens are sent to Tavily. `ASKDO_WEB=off` turns that off.
 - The last conversation is kept in `~/.local/state/askdo/last.json`, readable only by you. `--to` puts a copy in `handoff/` next to it, and the tool you name sends it to its own model. `--reset` deletes both.
 
 ## Tests
