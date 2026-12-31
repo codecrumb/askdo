@@ -20,7 +20,7 @@ It is one Python file with no dependencies. It works with any OpenAI-compatible 
 You need macOS or Linux, with Python 3.8 or newer and bash.
 
 ```sh
-npm install -g askdo
+npm install -g @codecrumb/askdo
 ```
 
 Or without npm:

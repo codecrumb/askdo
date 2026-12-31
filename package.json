@@ -1,5 +1,5 @@
 {
-  "name": "askdo",
+  "name": "@codecrumb/askdo",
   "version": "1.0.0",
   "description": "Ask a quick question, or have a small task done, from any shell. One Python file, any OpenAI-compatible endpoint.",
   "keywords": ["cli", "ai", "agent", "terminal", "shell", "llm", "openai-compatible"],
@@ -16,6 +16,9 @@
   },
   "files": ["askdo"],
   "os": ["darwin", "linux"],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "test": "python3 tests/test_askdo.py"
   }
