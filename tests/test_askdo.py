@@ -30,8 +30,53 @@ def bash(*commands, **more):
         for i, command in enumerate(commands)]}, "finish_reason": "tool_calls"}]}]
 
 
+def claude(*blocks, stop="end_turn"):
+    """Anthropic events. A block is text, ("think", text, signature) or ("bash", id, command)."""
+    events = [{"type": "message_start", "message": {}}]
+    for i, block in enumerate(blocks):
+        if isinstance(block, str):
+            start, deltas = {"type": "text", "text": ""}, [{"type": "text_delta", "text": block}]
+        elif block[0] == "think":
+            start = {"type": "thinking", "thinking": "", "signature": ""}
+            deltas = [{"type": "thinking_delta", "thinking": block[1]}, {"type": "signature_delta", "signature": block[2]}]
+        else:
+            start = {"type": "tool_use", "id": block[1], "name": "bash", "input": {}}
+            whole = json.dumps({"command": block[2]})
+            deltas = [{"type": "input_json_delta", "partial_json": part} for part in ("", whole[:5], whole[5:])]
+        events.append({"type": "content_block_start", "index": i, "content_block": start})
+        events += [{"type": "content_block_delta", "index": i, "delta": d} for d in deltas]
+        events.append({"type": "content_block_stop", "index": i})
+    return events + [{"type": "message_delta", "delta": {"stop_reason": stop}}, {"type": "message_stop"}]
+
+
+def responses(*items, end="response.completed", **response):
+    events = []
+    for item in items:
+        for part in item.get("content") or []:
+            events.append({"type": "response.output_text.delta", "delta": part["text"]})
+        events.append({"type": "response.output_item.done", "item": item})
+    return events + [{"type": end, "response": response}]
+
+
+def said(content):
+    return {"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+            "content": [{"type": "output_text", "text": content, "annotations": []}]}
+
+
 class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.lists.append((self.path, dict(self.headers)))
+        models = self.server.models
+        self.send_response(models if isinstance(models, int) else 200)
+        if models == 302:
+            self.send_header("Location", "/elsewhere")
+        self.end_headers()
+        if not isinstance(models, int):
+            self.wfile.write(json.dumps({"data": models}).encode())
+
     def do_POST(self):
+        self.server.paths.append(self.path)
+        self.server.headers = dict(self.headers)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.seen.append((body, self.headers["Authorization"]))
         reply = self.server.replies.pop(0)
@@ -59,8 +104,10 @@ class AskdoTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name)
         self.config = self.home / ".config/askdo/config"
+        self.providers = self.config.with_name("providers.json")
         self.server = HTTPServer(("127.0.0.1", 0), Handler)
         self.server.seen, self.server.replies = [], []
+        self.server.paths, self.server.lists, self.server.models = [], [], 404
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -263,7 +310,7 @@ class AskdoTest(unittest.TestCase):
     def test_setup_saves_and_works(self):
         self.bare_env()
         output, code = self.terminal("--setup", replies=[text("ready")], answers=[
-            ("Endpoint", self.url), ("API key", "secret-key"), ("Model", "m1")])
+            ("name or URL", self.url), ("API [", ""), ("API key", "secret-key"), ("Model", "m1")])
         self.assertEqual(code, 0, output)
         self.assertNotIn("secret-key", output)
         self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
@@ -276,7 +323,7 @@ class AskdoTest(unittest.TestCase):
         self.config.parent.mkdir(parents=True)
         self.config.write_text(f"# note\nASKDO_API_KEY=old\nASKDO_BASE_URL={self.url}\nASKDO_MODEL=m1\nASKDO_TOOLS=off\n")
         self.terminal("--setup", replies=[text("ready")], answers=[
-            ("Endpoint", ""), ("API key", ""), ("Model", "m2")])
+            ("name or URL", ""), ("API [", ""), ("API key", ""), ("Model", "m2")])
         saved = self.config.read_text()
         for line in ("# note", "ASKDO_API_KEY=old", "ASKDO_MODEL=m2", "ASKDO_TOOLS=off"):
             self.assertIn(line, saved)
@@ -286,16 +333,184 @@ class AskdoTest(unittest.TestCase):
         self.config.parent.mkdir(parents=True)
         self.config.write_text("ASKDO_API_KEY=old\nASKDO_BASE_URL=https://example.invalid\nASKDO_MODEL=m1\n")
         self.terminal("--setup", replies=[text("ready")], answers=[
-            ("Endpoint", self.url), ("API key", ""), ("Model", "m2")])
+            ("name or URL", self.url), ("API [", ""), ("API key", ""), ("Model", "m2")])
         self.assertEqual(self.server.seen[-1][1], "Bearer none")
 
     def test_setup_failed_test_saves_nothing_by_default(self):
         self.bare_env()
         output, code = self.terminal("--setup", replies=[401], answers=[
-            ("Endpoint", self.url), ("API key", "bad"), ("Model", "m1"), ("Save anyway", "")])
+            ("name or URL", self.url), ("API [", ""), ("API key", "bad"), ("Model", "m1"), ("Save anyway", "")])
         self.assertIn("HTTP 401", output)
         self.assertEqual(code, 1)
         self.assertFalse(self.config.exists())
+
+    def write_config(self, **settings):
+        self.bare_env()
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text("".join(f"ASKDO_{k}={v}\n" for k, v in settings.items()))
+
+    def test_setup_switches_back_without_the_key(self):
+        self.write_config(API_KEY="one", BASE_URL=self.url, MODEL="m1", EXTRA='{"a":1}', TOOLS="off")
+        other = self.url + "/other"
+        self.terminal("--setup", replies=[text("ready")], answers=[
+            ("name or URL", other), ("API [", ""), ("API key", "two"), ("Model", "m2")])
+        self.assertNotIn("a", self.server.seen[-1][0])
+        saved = self.config.read_text()
+        self.assertNotIn("EXTRA", saved)
+        self.assertIn("ASKDO_TOOLS=off", saved)
+        self.assertEqual(stat.S_IMODE(self.providers.stat().st_mode), 0o600)
+        output, code = self.terminal("--setup", replies=[text("ready")], answers=[
+            ("name or URL", self.url), ("API [", ""), ("API key", ""), ("Model", "")])
+        self.assertEqual(code, 0, output)
+        body, authorization = self.server.seen[-1]
+        self.assertEqual((body["model"], body["a"], authorization), ("m1", 1, "Bearer one"))
+        self.assertIn('ASKDO_EXTRA={"a":1}', self.config.read_text())
+        self.assertEqual(json.loads(self.providers.read_text())[other]["ASKDO_API_KEY"], "two")
+
+    def test_setup_lists_filters_and_checks_models(self):
+        self.bare_env()
+        self.server.models = [{"id": f"big-{i}", "created": i} for i in range(30)] + [
+            {"id": "text-embed-1", "created": 99}, {"id": "bad\nASKDO_TOOLS=on", "created": 99}, {"id": "models/tiny-x", "created": 50}]
+        output, code = self.terminal("--setup", replies=[text("ready")], answers=[
+            ("name or URL", self.url), ("API [", "1"), ("API key", "k"),
+            ("number or name", "99"), ("number or name", "nope"), ("Use it anyway", "n"),
+            ("number or name", "big 2"), ("number or name", "2")])
+        self.assertEqual(code, 0, output)
+        self.assertIn(" 1 tiny-x", output)
+        self.assertIn("16 more", output)
+        self.assertNotIn("embed", output)
+        self.assertNotIn("bad", output)
+        self.assertIn("ASKDO_MODEL=big-28\n", self.config.read_text())
+        self.assertEqual(self.server.lists[0][1]["Authorization"], "Bearer k")
+
+    def test_setup_picks_a_provider_by_name(self):
+        self.write_config(API_KEY="old", BASE_URL="https://api.anthropic.com/v1", MODEL="m1")
+        output, _ = self.terminal("--setup", answers=[
+            ("name or URL", "open"), ("name or URL", "nothing"), ("name or URL", "ollama"), ("API key", "a b")])
+        self.assertIn(" 1 Anthropic (current)", output)
+        self.assertIn("more than one: OpenAI, OpenRouter", output)
+        self.assertIn("odd character", output)
+        self.assertNotIn("API [", output)
+        self.assertIn("API_KEY=old", self.config.read_text())
+
+    def test_the_key_does_not_follow_a_redirect(self):
+        self.bare_env()
+        self.server.models = 302
+        self.terminal("--setup", replies=[text("ready")], answers=[
+            ("name or URL", self.url), ("API [", ""), ("API key", "k"), ("Model", "m")])
+        self.assertEqual([path for path, _ in self.server.lists], ["/models"])
+
+    # other APIs
+
+    def test_unknown_api_is_refused(self):
+        self.env["ASKDO_API"] = "soap"
+        self.assertIn("must be one of", self.askdo("x").stdout)
+
+    def test_another_format_is_one_line(self):
+        self.env["ASKDO_API"] = "anthropic"
+        result = self.askdo("x", replies=[[{"type": "content_block_start"}]])
+        self.assertIn("is not anthropic", result.stdout)
+        self.assertNotIn("Traceback", result.stdout)
+
+    def test_setup_for_anthropic(self):
+        self.bare_env()
+        self.server.models = [{"id": "claude-a", "created_at": "2026"}, {"id": "claude-b", "created_at": "2025"}]
+        _, code = self.terminal("--setup", replies=[claude("ready")], answers=[
+            ("name or URL", self.url + "/anthropic"), ("API [anthropic]", ""), ("API key", "k"), ("Model", "1")])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.server.lists[0][0], "/anthropic/v1/models?limit=1000")
+        self.assertEqual(self.server.paths[-1], "/anthropic/v1/messages")
+        self.assertIn("ASKDO_API=anthropic\n", self.config.read_text())
+
+    def test_anthropic_tools_and_thinking(self):
+        self.env["ASKDO_API"] = "anthropic"
+        result = self.askdo("-y", "x", replies=[
+            claude(("think", "hm", "sig"), "Looking.", ("bash", "t1", "echo one"), ("bash", "t2", "echo two"), stop="tool_use"),
+            claude("done")])
+        self.assertIn("Looking.\n", result.stdout)
+        self.assertIn("done", result.stdout)
+        body = self.server.seen[-1][0]
+        headers = {k.lower(): v for k, v in self.server.headers.items()}
+        self.assertEqual((headers["x-api-key"], self.server.paths[-1]), ("k", "/v1/messages"))
+        self.assertIn("You are `askdo`", body["system"])
+        self.assertEqual(body["tools"][0]["input_schema"]["required"], ["command"])
+        user, assistant, results = body["messages"]
+        self.assertEqual(assistant["content"], [
+            {"type": "thinking", "thinking": "hm", "signature": "sig"}, {"type": "text", "text": "Looking."},
+            {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "echo one"}},
+            {"type": "tool_use", "id": "t2", "name": "bash", "input": {"command": "echo two"}}])
+        self.assertEqual([r["tool_use_id"] for r in results["content"]], ["t1", "t2"])
+        self.assertIn("two", results["content"][1]["content"])
+
+        def thinking():
+            return "signature" in json.dumps(self.server.seen[-1][0]["messages"])
+        self.askdo("-c", "same", replies=[claude("ok")])
+        self.assertTrue(thinking())
+        # Signed thinking is only valid under the system prompt it was made with.
+        self.config.parent.mkdir(parents=True)
+        self.config.with_name("notes.md").write_text("new note")
+        self.askdo("-c", "changed", replies=[claude("ok")])
+        self.assertFalse(thinking())
+        self.assertIn("tool_use", json.dumps(self.server.seen[-1][0]["messages"]))
+
+    def test_anthropic_replies_that_stop_early_run_nothing(self):
+        self.env["ASKDO_API"] = "anthropic"
+        mark = self.home / "ran"
+        call = ("bash", "t1", f"touch '{mark}'")
+        for reply, expected in ((claude(call, stop="max_tokens"), "length limit"), (claude(call, stop="refusal"), "declined"),
+                                (claude(call, stop="tool_use")[:-2], "cut off"),
+                                ([{"type": "error", "error": {"message": "overloaded"}}], "overloaded")):
+            self.assertIn(expected, self.askdo("-y", "x", replies=[reply]).stdout)
+        self.assertFalse(mark.exists())
+
+    def test_responses_tools_and_thinking(self):
+        self.env["ASKDO_API"] = "openai-responses"
+        call = {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "bash", "arguments": '{"command": "echo one"}'}
+        result = self.askdo("-y", "x", replies=[
+            responses({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "secret"}, call),
+            responses(said("done"))])
+        self.assertIn("done", result.stdout)
+        body = self.server.seen[-1][0]
+        self.assertEqual((self.server.paths[-1], body["store"]), ("/responses", False))
+        self.assertIn("You are `askdo`", body["instructions"])
+        self.assertEqual(body["tools"][0]["name"], "bash")
+        user, reasoning, again, output = body["input"]
+        self.assertEqual(reasoning, {"type": "reasoning", "summary": [], "encrypted_content": "secret"})
+        self.assertEqual((again["call_id"], "id" in again), ("c1", False))
+        self.assertEqual((output["type"], output["call_id"]), ("function_call_output", "c1"))
+        self.assertIn("one", output["output"])
+
+    def test_responses_that_stop_early_run_nothing(self):
+        self.env["ASKDO_API"] = "openai-responses"
+        mark = self.home / "ran"
+        call = {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": json.dumps({"command": f"touch '{mark}'"})}
+        for reply, expected in (
+                (responses(call, end="response.incomplete", incomplete_details={"reason": "max_output_tokens"}), "max_output_tokens"),
+                (responses(call, end="response.failed", error={"message": "broke"}), "broke"),
+                (responses(call)[:-1], "cut off")):
+            self.assertIn(expected, self.askdo("-y", "x", replies=[reply]).stdout)
+        self.assertFalse(mark.exists())
+
+    def test_a_conversation_moves_between_apis(self):
+        first = bash("echo one")
+        first[0]["choices"][0]["delta"]["tool_calls"][0]["id"] = "functions.bash:0"
+        first[0]["choices"][0]["delta"]["reasoning_content"] = "deep"
+        self.askdo("-y", "x", replies=[first, text("a1")])
+        self.env["ASKDO_API"] = "anthropic"
+        self.askdo("-c", "y", replies=[claude(("think", "hm", "sig"), "a2")])
+        messages = self.server.seen[-1][0]["messages"]
+        self.assertEqual(messages[1]["content"][0]["id"], "functions_bash_0")
+        self.assertEqual(messages[2]["content"][0]["tool_use_id"], "functions_bash_0")
+        self.env["ASKDO_API"] = "openai-responses"
+        self.askdo("-c", "z", replies=[responses(said("a3"))])
+        kinds = [i.get("type", i.get("role")) for i in self.server.seen[-1][0]["input"]]
+        self.assertEqual(kinds, ["user", "function_call", "function_call_output", "assistant", "user", "assistant", "user"])
+        del self.env["ASKDO_API"]
+        self.askdo("-c", "w", replies=[text("a4")])
+        messages = self.server.seen[-1][0]["messages"]
+        self.assertEqual([m["content"] for m in messages if m["role"] == "assistant"], ["", "a1", "a2", "a3"])
+        for m in messages:
+            self.assertLessEqual(set(m), {"role", "content", "tool_calls", "tool_call_id"})
 
     # the > prompt
 
@@ -399,7 +614,7 @@ class AskdoTest(unittest.TestCase):
     def test_setup_asks_before_adding_the_alias(self):
         self.bare_env()
         self.env["SHELL"] = "/bin/zsh"
-        first = [("Endpoint", self.url), ("API key", "k"), ("Model", "m1")]
+        first = [("name or URL", self.url), ("API [", ""), ("API key", "k"), ("Model", "m1")]
         self.terminal("--setup", replies=[text("ready")], answers=first + [("Add an alias", "")])
         self.assertFalse((self.home / ".zshrc").exists())
         self.terminal("--setup", replies=[text("ready")], answers=first + [("Add an alias", "y")])

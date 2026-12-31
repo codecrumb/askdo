@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """askdo - ask a quick question, or have a small task done, from any shell.
 
-Works with any OpenAI-compatible endpoint. Python 3.8+, no dependencies.
+Works with OpenAI-compatible and Anthropic-compatible endpoints. Python 3.8+, no dependencies.
 """
 import getpass
 import http.client
@@ -20,10 +20,11 @@ import termios
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 HELP = """usage: askdo how do I do X           ask, or give it a task
        askdo                       open a > prompt: no quotes needed, keep chatting
@@ -35,7 +36,7 @@ HELP = """usage: askdo how do I do X           ask, or give it a task
   -y, --yes               run commands without asking first
   -m, --model MODEL       use another model this once
   -n, --notes             edit the notes it always sees, such as "I use zsh and Homebrew"
-      --setup             choose the endpoint, key and model
+      --setup             choose or switch the provider, key and model
       --alias             zsh: let you write ? and * without quotes
   -h, --help
       --version
@@ -52,6 +53,7 @@ config: ~/.config/askdo/config (environment variables win over the file)
   ASKDO_API_KEY=...
   ASKDO_BASE_URL=https://api.deepseek.com
   ASKDO_MODEL=deepseek-flash
+  ASKDO_API=openai   what the endpoint speaks: openai, openai-responses or anthropic
   ASKDO_EXTRA={"thinking":{"type":"disabled"}}   extra JSON for the request
   ASKDO_TOOLS=off   answers only: never offers to run commands
   ASKDO_ENTER=no    Enter skips a command instead of running it
@@ -59,12 +61,33 @@ config: ~/.config/askdo/config (environment variables win over the file)
 
 CONFIG = Path.home() / ".config/askdo/config"
 NOTES = CONFIG.with_name("notes.md")
+PROVIDERS = CONFIG.with_name("providers.json")   # every provider you set up, with its key
 HISTORY = Path.home() / ".local/state/askdo/last.json"
 HANDOFF = HISTORY.parent / "handoff/conversation.md"   # a folder of its own, to share only that
 DEFAULT_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-flash"
+APIS = {
+    "openai": "OpenAI-compatible, what most endpoints speak",
+    "openai-responses": "OpenAI's newer Responses API",
+    "anthropic": "Anthropic-compatible, for Claude",
+}
+PRESETS = [   # name, endpoint, API
+    ("DeepSeek", DEFAULT_URL, "openai"),
+    ("OpenAI", "https://api.openai.com/v1", "openai-responses"),
+    ("Anthropic", "https://api.anthropic.com/v1", "anthropic"),
+    ("OpenRouter", "https://openrouter.ai/api/v1", "openai"),
+    ("Groq", "https://api.groq.com/openai/v1", "openai"),
+    ("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "openai"),
+    ("Mistral", "https://api.mistral.ai/v1", "openai"),
+    ("xAI", "https://api.x.ai/v1", "openai"),
+    ("Ollama", "http://localhost:11434/v1", "openai"),
+]
+# These settings belong to one provider, so they are saved and switched together.
+PROVIDER_KEYS = ("ASKDO_API_KEY", "ASKDO_BASE_URL", "ASKDO_API", "ASKDO_MODEL", "ASKDO_EXTRA")
 TARGETS = ("claude", "codex", "hermes", "opencode")
 MAX_TURNS = 16
+MAX_TOKENS = 16_000   # per reply, only sent to Anthropic, which requires a limit
+SHOWN_MODELS = 15
 MAX_NOTES = 4_000      # characters of notes sent with each request
 MAX_OUTPUT = 12_000   # characters of command output the model sees
 SHOWN_LINES = 12      # lines of command output echoed to you
@@ -123,9 +146,12 @@ def read_config():
 
 
 def resolve(cfg):
-    """Turn raw settings into (url, key, model, extra, tools)."""
+    """Turn raw settings into (url, key, model, extra, tools, api)."""
     url = cfg.get("ASKDO_BASE_URL", DEFAULT_URL).rstrip("/")
-    deepseek = url.startswith(DEFAULT_URL)
+    api = cfg.get("ASKDO_API") or "openai"
+    if api not in APIS:
+        die(f"ASKDO_API must be one of: {', '.join(APIS)}")
+    deepseek = url.startswith(DEFAULT_URL) and api == "openai"
     key, model = cfg.get("ASKDO_API_KEY"), cfg.get("ASKDO_MODEL")
     if not key:
         die("no API key yet. Run: askdo --setup")
@@ -139,8 +165,10 @@ def resolve(cfg):
         extra = json.loads(extra)
     except ValueError:
         die("ASKDO_EXTRA is not valid JSON")
+    if not isinstance(extra, dict):
+        die('ASKDO_EXTRA must be a JSON object, such as {"key": "value"}')
     tools = cfg.get("ASKDO_TOOLS", "on").lower() not in ("off", "0", "no", "false")
-    return url, key, model, extra, tools
+    return url, key, model, extra, tools, api
 
 
 def load_config(model=None):
@@ -159,42 +187,161 @@ def write_private(path, text):
     temporary.replace(path)
 
 
+def read_providers():
+    """Every provider set up so far, as {endpoint: settings}."""
+    try:
+        saved = json.loads(PROVIDERS.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        die(f"cannot read {PROVIDERS}: {e}")
+    if not isinstance(saved, dict):
+        die(f"cannot read {PROVIDERS}: it is not a JSON object")
+    return {url: settings for url, settings in saved.items() if isinstance(settings, dict)}
+
+
+def yes_to(question):
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def find(text, names):
+    """The names that a typed number, name, or part of a name stands for."""
+    if text.isdigit():
+        return [names[int(text) - 1]] if 0 < int(text) <= len(names) else []
+    exact = [n for n in names if n.lower() == text.lower()]
+    return exact or [n for n in names if all(word in n.lower() for word in text.lower().split())]
+
+
+def choose_provider(current, saved):
+    """Ask for a provider. Returns (endpoint, API)."""
+    presets = {url: (name, api) for name, url, api in PRESETS}
+    names = {}
+    for url in [*saved, *presets]:   # the ones you use come first
+        names.setdefault(presets[url][0] if url in presets else url, url)
+    print("Providers:")
+    for i, (name, url) in enumerate(names.items(), 1):
+        note = " (current)" if url == current else " (saved)" if url in saved else ""
+        print(f"  {i:2} {visible(name)}{note}")
+    print("Or type the URL of any other endpoint.")
+    default = next((name for name, url in names.items() if url == current), "")
+    while True:
+        text = input(f"Provider: number, name or URL{f' [{visible(default)}]' if default else ''}: ").strip()
+        if "://" in text:
+            url = text.rstrip("/")
+            if re.fullmatch(r"https?://[!-~]+", url):
+                break
+            print("The endpoint must start with http:// or https://, without spaces.")
+            continue
+        found = find(text or default, list(names)) if text or default else []
+        if len(found) == 1:
+            url = names[found[0]]
+            break
+        print("That matches more than one: " + ", ".join(map(visible, found)) if found
+              else "Type a number or a name from the list, or a full URL.")
+    if url in presets:
+        return url, presets[url][1]
+    guess = saved.get(url, {}).get("ASKDO_API")
+    if guess not in APIS:
+        guess = "anthropic" if urllib.parse.urlsplit(url).path.endswith(("/anthropic", "/anthropic/v1")) else "openai"
+    print("What does it speak?")
+    for i, (name, about) in enumerate(APIS.items(), 1):
+        print(f"  {i} {name}: {about}")
+    while True:
+        text = input(f"API [{guess}]: ").strip()
+        found = find(text, list(APIS)) if text else [guess]
+        if len(found) == 1:
+            return url, found[0]
+        print("Type 1, 2 or 3.")
+
+
+def list_models(url, key, api):
+    """The provider's own list of model names, newest first when it says so."""
+    try:
+        with open_url(api_url(url, api, "/models") + ("?limit=1000" if api == "anthropic" else ""),
+                      headers(url, key, api), timeout=15) as response:
+            models = json.loads(response.read(20_000_000))
+        models = models["data"] if isinstance(models, dict) else models
+        if models and all(isinstance(m.get("created"), int) for m in models):
+            models.sort(key=lambda m: -m["created"])
+        names = [re.sub("^models/", "", m["id"]) for m in models]
+    except urllib.error.HTTPError as e:
+        print(f"Could not list the models (HTTP {e.code}{', is the key right?' if e.code in (400, 401, 403) else ''}).")
+        return []
+    except (OSError, ValueError, http.client.HTTPException, KeyError, TypeError, AttributeError):
+        print("Could not list the models.")
+        return []
+    other = r"embed|whisper|tts|moderation|dall-e|rerank|transcribe|realtime|-image"
+    return [n for n in dict.fromkeys(names) if re.fullmatch("[!-~]+", n) and not re.search(other, n, re.I)]
+
+
+def choose_model(models, default):
+    shown = models
+    while True:
+        for i, name in enumerate(shown[:SHOWN_MODELS], 1):
+            print(f"  {i:2} {name}")
+        if len(shown) > SHOWN_MODELS:
+            print(f"     … and {len(shown) - SHOWN_MODELS} more, type part of a name to find one")
+        text = input(f"Model{': number or name' if models else ''}{f' [{default}]' if default else ''}: ").strip()
+        if not text:
+            if default:
+                return default
+            die("a model is needed, nothing was saved")
+        if text.isdigit() and shown:
+            found = find(text, shown[:SHOWN_MODELS])
+            if found:
+                return found[0]
+            print("That number is not in the list.")
+            continue
+        found = find(text, models)
+        if len(found) == 1:
+            if found[0] != text:
+                print(f"Using {found[0]}")
+            return found[0]
+        if found:
+            shown = found
+        elif not models or yes_to(f"{visible(text)} is not in the provider's list. Use it anyway?"):
+            return text
+
+
 def setup():
     if not sys.stdin.isatty():
         die("--setup needs a terminal")
-    old = read_config()
-    print("Any OpenAI-compatible endpoint works, for example:\n"
-          "  https://api.deepseek.com       https://api.openai.com/v1\n"
-          "  https://openrouter.ai/api/v1   http://localhost:11434/v1 (Ollama)")
-    old_url = old.get("ASKDO_BASE_URL", DEFAULT_URL)
-    url = (input(f"Endpoint [{old_url}]: ").strip() or old_url).rstrip("/")
-    if not url.startswith(("http://", "https://")):
-        die("the endpoint must start with http:// or https://")
+    config, saved = read_config(), read_providers()
+    current = config.get("ASKDO_BASE_URL", DEFAULT_URL).rstrip("/")
+    if config.get("ASKDO_API_KEY"):
+        active = {k: config[k] for k in PROVIDER_KEYS if k in config}
+        saved = {current: {**active, "ASKDO_BASE_URL": current}, **{u: s for u, s in saved.items() if u != current}}
+    url, api = choose_provider(current if current in saved else "", saved)
     # A saved key or model belongs to its endpoint, so never carry it to another one.
-    same = url == old_url.rstrip("/")
-    old_key = old.get("ASKDO_API_KEY") if same else None
-    hint = "Enter keeps the current one" if old_key else "hidden, Enter if it needs none"
+    old = saved.get(url, {})
+    old_key = old.get("ASKDO_API_KEY")
+    hint = "Enter keeps the saved one" if old_key else "hidden, Enter if it needs none"
     key = getpass.getpass(f"API key ({hint}): ").strip() or old_key or "none"
-    default = (old.get("ASKDO_MODEL") if same else None) or (DEFAULT_MODEL if url == DEFAULT_URL else "")
-    model = input(f"Model [{default}]: " if default else "Model: ").strip() or default
-    if not model:
-        die("a model is needed, nothing was saved")
+    if not re.fullmatch("[!-~]+", key):
+        die("the key has a space or another odd character in it, nothing was saved")
+    default = old.get("ASKDO_MODEL") or (DEFAULT_MODEL if url == DEFAULT_URL else "")
+    model = choose_model(list_models(url, key, api), default)
 
-    new = {"ASKDO_API_KEY": key, "ASKDO_BASE_URL": url, "ASKDO_MODEL": model}
+    new = {"ASKDO_API_KEY": key, "ASKDO_BASE_URL": url, "ASKDO_API": api, "ASKDO_MODEL": model}
+    if "ASKDO_EXTRA" in old and old.get("ASKDO_API", "openai") == api:
+        new["ASKDO_EXTRA"] = old["ASKDO_EXTRA"]
+    others = {k: v for k, v in config.items() if k not in PROVIDER_KEYS}
     print("Testing...", flush=True)
     try:
-        call_model(resolve({**old, **new}), [{"role": "user", "content": "Reply with one word: ready"}])
+        call_model(resolve({**others, **new}), [{"role": "user", "content": "Reply with one word: ready"}])
     except SystemExit as e:
         print(e)
-        if input("The test failed. Save anyway? [y/N] ").strip().lower() not in ("y", "yes"):
+        if not yes_to("The test failed. Save anyway?"):
             print("askdo: nothing was saved")
             sys.exit(1)
     kept = [line for line in (CONFIG.read_text().splitlines() if CONFIG.exists() else [])
-            if line.split("=", 1)[0].strip() not in new]
+            if line.split("=", 1)[0].strip() not in PROVIDER_KEYS]
+    saved[url] = new
+    write_private(PROVIDERS, json.dumps(saved, indent=2) + "\n")
     write_private(CONFIG, "\n".join([f"{k}={v}" for k, v in new.items()] + kept) + "\n")
     print(f"askdo: saved to {CONFIG}")
     if is_zsh() and not has_alias():
-        if input(f"Add an alias to {zshrc()}, so ? and * work without quotes? [y/N] ").strip().lower() in ("y", "yes"):
+        if yes_to(f"Add an alias to {zshrc()}, so ? and * work without quotes?"):
             add_alias()
 
 
@@ -284,29 +431,90 @@ class Thinking:
     __exit__ = clear
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would take the key to another address."""
+    def redirect_request(self, *_):
+        return None
+
+
+def open_url(url, header, body=None, timeout=120):
+    request = urllib.request.Request(url, None if body is None else json.dumps(body).encode(), header)
+    return urllib.request.build_opener(NoRedirect).open(request, timeout=timeout)
+
+
+def api_url(url, api, path):
+    # Anthropic-style endpoints are often given without the /v1 that every request needs.
+    return url + ("/v1" if api == "anthropic" and not url.endswith("/v1") else "") + path
+
+
+def is_claude_api(url):
+    return urllib.parse.urlsplit(url).hostname == "api.anthropic.com"
+
+
+def headers(url, key, api):
+    common = {"Content-Type": "application/json", "User-Agent": f"askdo/{VERSION}"}
+    if api != "anthropic":
+        return {**common, "Authorization": f"Bearer {key}"}
+    if is_claude_api(url):
+        return {**common, "x-api-key": key, "anthropic-version": "2026-10-21"}
+    # Compatible endpoints differ in which key header they read, and know the first version.
+    return {**common, "x-api-key": key, "Authorization": f"Bearer {key}", "anthropic-version": "2023-06-01"}
+
+
 def call_model(cfg, messages):
+    """Stream one reply to the terminal and return it as an assistant message.
+
+    Conversations are kept in the OpenAI chat format, whatever the API. What only the same model
+    can read back, such as signed thinking, goes in "native"; see forget_thinking.
+    """
     with Thinking() as thinking:
-        return stream_reply(cfg, messages, thinking)
+        def show(text):
+            thinking.clear()
+            print(visible(text), end="", flush=True)
+
+        api = cfg[5]
+        try:
+            message = {"openai": chat_reply, "openai-responses": responses_reply,
+                       "anthropic": anthropic_reply}[api](cfg, messages, show)
+        except (KeyError, TypeError, AttributeError):
+            die(f"{cfg[0]} sent a reply that is not {api}, nothing from it was run")
+        if message["content"] and not message["content"].endswith("\n"):
+            print()
+    problem = message.pop("problem", None)
+    if problem:
+        die(f"{problem}, nothing from it was run")
+    message["from"] = source(cfg)
+    return message
 
 
-def stream_reply(cfg, messages, thinking):
-    """Stream one reply to the terminal and return it as an assistant message."""
-    url, key, model, extra, tools = cfg
-    body = {"model": model, "messages": messages, "stream": True, **extra}
-    if tools:
-        body["tools"] = TOOLS
+def source(cfg):
+    # Signed thinking also covers the tools, which can change with the version.
+    return " ".join([cfg[5], cfg[0], cfg[2]] + ([VERSION] if cfg[5] != "openai" else []))
+
+
+def forget_thinking(cfg, messages, system):
+    """Drop thinking that this model cannot read, or that was signed under another system prompt."""
+    other = [m for m in messages if m.get("from", source(cfg)) != source(cfg)]
+    for m in other:
+        for name in ("from", "reasoning_content"):
+            m.pop(name, None)
+    if other or (messages and messages[0]["content"] != system):
+        for m in messages:
+            m.pop("native", None)
+
+
+def stream(cfg, path, body):
+    """Send a request and yield the events of the reply. Any failure ends in one line."""
+    url, key, _, extra, _, api = cfg
     try:
-        request = urllib.request.Request(
-            url + "/chat/completions", json.dumps(body).encode(),
-            {"Authorization": f"Bearer {key}", "Content-Type": "application/json",
-             "User-Agent": f"askdo/{VERSION}"})
-        response = urllib.request.urlopen(request, timeout=120)
+        response = open_url(api_url(url, api, path), headers(url, key, api), {**body, "stream": True, **extra})
     except urllib.error.HTTPError as e:
-        die(f"HTTP {e.code} from {url}: {visible(e.read(500).decode(errors='replace'))}")
+        detail = visible(e.read(500).decode(errors="replace"))
+        if api == "openai" and "/v1/responses" in detail:
+            detail += "\naskdo: this model needs the Responses API. Set ASKDO_API=openai-responses, or run: askdo --setup"
+        die(f"HTTP {e.code} from {url}: {detail}")
     except (OSError, ValueError, http.client.HTTPException) as e:
         die(f"cannot reach {url}: {e}")
-
-    text, reasoning, calls, finished = "", "", {}, False
     try:
         with response:
             for raw in response:
@@ -315,42 +523,189 @@ def stream_reply(cfg, messages, thinking):
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
-                    finished = True
-                    break
+                    yield {"type": "[DONE]"}
+                    return
                 event = json.loads(data)
                 if event.get("error"):
                     die(f"error from {url}: {visible(str(event['error']))}")
-                if not event.get("choices"):
-                    continue
-                choice = event["choices"][0]
-                finished = finished or bool(choice.get("finish_reason"))
-                delta = choice.get("delta") or {}
-                reasoning += delta.get("reasoning_content") or ""
-                if delta.get("content"):
-                    thinking.clear()
-                    text += delta["content"]
-                    print(visible(delta["content"]), end="", flush=True)
-                for part in delta.get("tool_calls") or []:
-                    call = calls.setdefault(part.get("index", 0), {"id": "", "name": "", "arguments": ""})
-                    function = part.get("function") or {}
-                    call["id"] = part.get("id") or call["id"]
-                    call["name"] = function.get("name") or call["name"]
-                    call["arguments"] += function.get("arguments") or ""
+                yield event
     except (OSError, ValueError, http.client.HTTPException) as e:
         die(f"the reply from {url} broke off, nothing from it was run: {e}")
-    if text and not text.endswith("\n"):
-        print()
-    if not finished:
-        die("the reply was cut off, nothing from it was run")
+
+
+def tool_call(name, arguments, call_id=""):
+    return {"id": call_id or f"call_{os.urandom(8).hex()}", "type": "function",
+            "function": {"name": name, "arguments": arguments}}
+
+
+def chat_reply(cfg, messages, show):
+    """OpenAI-compatible: /chat/completions."""
+    body = {"model": cfg[2], "messages": [
+        {k: v for k, v in m.items() if k not in ("native", "from")} for m in messages]}
+    if cfg[4]:
+        body["tools"] = TOOLS
+    text, reasoning, calls, finished = "", "", {}, False
+    for event in stream(cfg, "/chat/completions", body):
+        if event.get("type") == "[DONE]":
+            finished = True
+        if not event.get("choices"):
+            continue
+        choice = event["choices"][0]
+        finished = finished or bool(choice.get("finish_reason"))
+        delta = choice.get("delta") or {}
+        reasoning += delta.get("reasoning_content") or ""
+        if delta.get("content"):
+            text += delta["content"]
+            show(delta["content"])
+        for part in delta.get("tool_calls") or []:
+            call = calls.setdefault(part.get("index", 0), {"id": "", "name": "", "arguments": ""})
+            function = part.get("function") or {}
+            call["id"] = part.get("id") or call["id"]
+            call["name"] = function.get("name") or call["name"]
+            call["arguments"] += function.get("arguments") or ""
 
     message = {"role": "assistant", "content": text}
+    if not finished:
+        message["problem"] = "the reply was cut off"
     if reasoning:
         message["reasoning_content"] = reasoning  # DeepSeek wants it back
-    if calls and tools:
-        message["tool_calls"] = [
-            {"id": c["id"] or f"call_{i}", "type": "function",
-             "function": {"name": c["name"], "arguments": c["arguments"]}}
-            for i, c in sorted(calls.items())]
+    if calls and cfg[4]:
+        message["tool_calls"] = [tool_call(c["name"], c["arguments"], c["id"]) for _, c in sorted(calls.items())]
+    return message
+
+
+def responses_reply(cfg, messages, show):
+    """OpenAI's /responses."""
+    items = []
+    for m in messages[1:] if messages[0]["role"] == "system" else messages:
+        if m["role"] == "tool":
+            items.append({"type": "function_call_output", "call_id": m["tool_call_id"], "output": m["content"]})
+        elif m.get("native"):
+            items += m["native"]
+        else:
+            if m["content"]:
+                items.append({"role": m["role"], "content": m["content"]})
+            items += [{"type": "function_call", "call_id": c["id"], **c["function"]} for c in m.get("tool_calls") or []]
+    # Nothing is stored at the provider, so the reply carries its thinking, encrypted, for us to send back.
+    body = {"model": cfg[2], "input": items, "store": False, "include": ["reasoning.encrypted_content"]}
+    if messages[0]["role"] == "system":
+        body["instructions"] = messages[0]["content"]
+    if cfg[4]:
+        body["tools"] = [{"type": "function", "strict": False, **t["function"]} for t in TOOLS]
+
+    text, output, problem = "", [], "the reply was cut off"
+    for event in stream(cfg, "/responses", body):
+        kind = event.get("type")
+        if kind in ("response.output_text.delta", "response.refusal.delta"):
+            text += event["delta"]
+            show(event["delta"])
+        elif kind == "response.output_item.done":
+            # Ids point to stored replies, and there are none.
+            output.append({k: v for k, v in event["item"].items() if k not in ("id", "status")})
+        elif kind == "response.completed":
+            problem = None
+        elif kind == "response.incomplete":
+            reason = ((event.get("response") or {}).get("incomplete_details") or {}).get("reason")
+            problem = f"the reply was cut off ({visible(str(reason))})"
+        elif kind == "response.failed":
+            problem = f"the reply failed: {visible(str((event.get('response') or {}).get('error')))}"
+        elif kind == "error":
+            problem = f"the reply failed: {visible(str(event.get('message')))}"
+    message = {"role": "assistant", "content": text, "native": output}
+    if problem:
+        message["problem"] = problem
+    calls = [tool_call(i.get("name", ""), i.get("arguments", ""), i.get("call_id"))
+             for i in output if i.get("type") == "function_call"]
+    if calls and cfg[4]:
+        message["tool_calls"] = calls
+    return message
+
+
+def anthropic_messages(messages):
+    """The conversation in Anthropic's format, without the system prompt."""
+    def safe(call_id):   # other providers use characters that Anthropic refuses
+        return re.sub(r"[^a-zA-Z0-9_-]", "_", call_id)
+
+    converted = []
+    for m in messages:
+        if m["role"] == "user":
+            converted.append({"role": "user", "content": m["content"]})
+        elif m["role"] == "tool":
+            result = {"type": "tool_result", "tool_use_id": safe(m["tool_call_id"]), "content": m["content"]}
+            # All results of one reply go back in one message.
+            if converted and converted[-1]["role"] == "user" and isinstance(converted[-1]["content"], list):
+                converted[-1]["content"].append(result)
+            else:
+                converted.append({"role": "user", "content": [result]})
+        elif m["role"] == "assistant":
+            blocks = m.get("native")
+            if not blocks:
+                blocks = [{"type": "text", "text": m["content"]}] if m["content"].strip() else []
+                for call in m.get("tool_calls") or []:
+                    blocks.append({"type": "tool_use", "id": safe(call["id"]), "name": call["function"]["name"],
+                                   "input": parse_object(call["function"]["arguments"])})
+            if blocks:
+                converted.append({"role": "assistant", "content": blocks})
+    return converted
+
+
+def parse_object(text):
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def anthropic_reply(cfg, messages, show):
+    """Anthropic-compatible: /messages."""
+    body = {"model": cfg[2], "max_tokens": MAX_TOKENS, "messages": anthropic_messages(messages)}
+    if messages[0]["role"] == "system":
+        body["system"] = messages[0]["content"]
+    if cfg[4]:
+        body["tools"] = [{"name": t["function"]["name"], "description": t["function"]["description"],
+                          "input_schema": t["function"]["parameters"]} for t in TOOLS]
+    if is_claude_api(cfg[0]):
+        body["cache_control"] = {"type": "ephemeral"}   # makes follow-ups cheaper
+
+    text, blocks, inputs, stop, ended = "", {}, {}, None, False
+    for event in stream(cfg, "/messages", body):
+        kind, index = event.get("type"), event.get("index")
+        if kind == "content_block_start":
+            blocks[index] = dict(event["content_block"])
+        elif kind == "content_block_delta" and index in blocks:
+            block, delta = blocks[index], event["delta"]
+            if delta["type"] == "text_delta":
+                block["text"] = block.get("text", "") + delta["text"]
+                text += delta["text"]
+                show(delta["text"])
+            elif delta["type"] == "input_json_delta":
+                inputs[index] = inputs.get(index, "") + delta["partial_json"]
+            elif delta["type"] == "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + delta["thinking"]
+            elif delta["type"] == "signature_delta":
+                block["signature"] = block.get("signature", "") + delta["signature"]
+        elif kind == "message_delta":
+            stop = event["delta"].get("stop_reason") or stop
+        elif kind == "message_stop":
+            ended = True
+
+    calls = []
+    for index, block in sorted(blocks.items()):
+        if block["type"] == "tool_use":
+            arguments = inputs.get(index) or json.dumps(block.get("input") or {})
+            block["input"] = parse_object(arguments)
+            calls.append(tool_call(block["name"], arguments, block["id"]))
+    message = {"role": "assistant", "content": text, "native": [
+        b for _, b in sorted(blocks.items()) if b["type"] != "text" or b["text"].strip()]}
+    if stop == "refusal":
+        message["problem"] = "the model declined to answer this"
+    elif stop == "max_tokens":
+        message["problem"] = 'the reply hit its length limit (raise it with ASKDO_EXTRA={"max_tokens": 32000})'
+    elif not ended:
+        message["problem"] = "the reply was cut off"
+    if calls and cfg[4]:
+        message["tool_calls"] = calls
     return message
 
 
@@ -503,7 +858,9 @@ def hand_off(tool, prompt):
 
 def reply(cfg, messages, prompt, yes):
     """Answer one question, running commands as needed. Adds to messages and saves them."""
-    messages[:] = [{"role": "system", "content": system_prompt(cfg[4])}] + messages[1:]
+    system = system_prompt(cfg[4])
+    forget_thinking(cfg, messages, system)
+    messages[:] = [{"role": "system", "content": system}] + messages[1:]
     complete = len(messages)
     messages.append({"role": "user", "content": prompt})
     try:

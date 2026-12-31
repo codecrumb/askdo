@@ -13,7 +13,7 @@ $ askdo "how much space do my logs take?"
 Your logs take 212 MB.
 ```
 
-It is one Python file with no dependencies. It works with any OpenAI-compatible endpoint and your own key, and it asks before it runs anything. It is a quick helper, not a full coding agent.
+It is one Python file with no dependencies. It works with your own key and any OpenAI-compatible or Anthropic-compatible endpoint, and it asks before it runs anything. It is a quick helper, not a full coding agent.
 
 ## Install
 
@@ -33,11 +33,15 @@ chmod +x ~/.local/bin/askdo
 
 (`~/.local/bin` must be on your `PATH`.)
 
-Then choose your endpoint, key and model:
+Then choose your provider, key and model:
 
 ```sh
 askdo --setup
 ```
+
+It knows DeepSeek, OpenAI, Anthropic, OpenRouter, Groq, Gemini, Mistral, xAI and Ollama, and takes the URL of any other endpoint. It lists the provider's models, and you can type part of a name to find one.
+
+Run it again to switch. It remembers every provider you set up, so Enter keeps the saved key and model.
 
 ## Use
 
@@ -57,7 +61,7 @@ some-command | askdo "why does this fail?"
 | `-y`, `--yes` | runs commands without asking first |
 | `-m`, `--model MODEL` | uses another model this once |
 | `-n`, `--notes` | opens your notes in your editor |
-| `--setup` | chooses the endpoint, key and model |
+| `--setup` | chooses or switches the provider, key and model |
 | `--alias` | zsh only: adds an alias to `.zshrc`, so `?` and `*` work without quotes |
 
 Options go before the text. Quote text that contains shell characters such as `'`, `?`, `;` or `$`, or use the `>` prompt.
@@ -80,9 +84,14 @@ When it wants to run a command, answer:
 | `ASKDO_API_KEY` | your key |
 | `ASKDO_BASE_URL` | the endpoint, including `/v1` if it has one. Default: `https://api.deepseek.com` |
 | `ASKDO_MODEL` | the model name |
-| `ASKDO_EXTRA` | extra JSON to add to each request |
+| `ASKDO_API` | what the endpoint speaks: `openai` (default), `openai-responses` or `anthropic` |
+| `ASKDO_EXTRA` | extra JSON to add to each request, such as `{"max_tokens": 32000}` |
 | `ASKDO_TOOLS=off` | answers only, never offers to run commands |
 | `ASKDO_ENTER=no` | Enter skips a command instead of running it |
+
+`openai` is Chat Completions, which most providers speak. Newer OpenAI models only use tools through `openai-responses`, so `--setup` picks that for OpenAI.
+
+`--setup` also keeps every provider you set up, with its key, in `~/.config/askdo/providers.json`, readable only by you. A key is only ever sent to its own endpoint.
 
 ## Notes
 
