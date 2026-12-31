@@ -1,0 +1,22 @@
+{
+  "name": "askdo",
+  "version": "1.0.0",
+  "description": "Ask a quick question, or have a small task done, from any shell. One Python file, any OpenAI-compatible endpoint.",
+  "keywords": ["cli", "ai", "agent", "terminal", "shell", "llm", "openai-compatible"],
+  "homepage": "https://github.com/codecrumb/askdo#readme",
+  "bugs": "https://github.com/codecrumb/askdo/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/codecrumb/askdo.git"
+  },
+  "license": "MIT",
+  "author": "codecrumb",
+  "bin": {
+    "askdo": "askdo"
+  },
+  "files": ["askdo"],
+  "os": ["darwin", "linux"],
+  "scripts": {
+    "test": "python3 tests/test_askdo.py"
+  }
+}
