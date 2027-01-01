@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/codecrumb/askdo/main/assets/icon.png" width="128" alt="askdo icon: a question mark joined to a > prompt">
+</p>
+
 # askdo
 
 Ask a quick question, or have a small task done, from any shell.

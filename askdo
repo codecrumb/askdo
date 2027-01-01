@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 HELP = """usage: askdo how do I do X           ask, or give it a task
        askdo                       open a > prompt: no quotes needed, keep chatting
@@ -149,6 +149,16 @@ TOOLS = [
 QUESTIONS = {"bash": "run it?", "read": "read it?", "write": "write it?", "edit": "change it?",
              "web_search": "search?", "web_fetch": "open it?"}
 
+LOGO = r"""
+ ▄███████▄▄        |
+███▀▀▀▀▀███        |     _        _    ____
+       ▄███ ▄▄     |    / \   ___| | _|  _ \  ___
+    ▄███▀▀ ▀███▄   |   / _ \ / __| |/ / | | |/ _ \
+    ▀▀       ▀███▄ |  / ___ \\__ \   <| |_| | (_) |
+    ▄▄     ▄▄███▀  | /_/   \_\___/_|\_\____/ \___/
+    ██   ▄███▀     |
+"""
+
 TTY = sys.stdout.isatty()
 
 
@@ -158,6 +168,18 @@ def dim(s):
 
 def cyan(s):
     return f"\033[36m{s}\033[39m" if TTY else s
+
+
+def banner():
+    """Show the logo, if the terminal has the room and the characters for it."""
+    utf8 = (sys.stdout.encoding or "").lower().replace("-", "") == "utf8"
+    if not (TTY and utf8) or shutil.get_terminal_size().columns < 60:
+        return
+    print()
+    for line in LOGO.strip("\n").splitlines():
+        mark, _, name = line.partition("|")
+        print(f"  \033[32m{mark}\033[39m {name}".rstrip())
+    print()
 
 
 def visible(s):
@@ -361,6 +383,7 @@ def choose_model(models, default):
 def setup():
     if not sys.stdin.isatty():
         die("--setup needs a terminal")
+    banner()
     config, saved = read_config(), read_providers()
     current = config.get("ASKDO_BASE_URL", DEFAULT_URL).rstrip("/")
     if config.get("ASKDO_API_KEY"):
