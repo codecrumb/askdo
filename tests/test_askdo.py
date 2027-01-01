@@ -3,6 +3,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import socket
 import stat
 import subprocess
@@ -114,7 +115,7 @@ class AskdoTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.home = Path(folder.name)
+        self.home, self.cwd = Path(folder.name), None
         self.config = self.home / ".config/askdo/config"
         self.providers = self.config.with_name("providers.json")
         self.server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -138,14 +139,26 @@ class AskdoTest(unittest.TestCase):
         """Run without a terminal."""
         self.server.replies[:] = replies
         extra = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
-        return subprocess.run([sys.executable, SCRIPT, *args], env=self.env, text=True, timeout=30,
+        return subprocess.run([sys.executable, SCRIPT, *args], env=self.env, text=True, timeout=30, cwd=self.cwd,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, **extra)
+
+    def conversations(self):
+        return list((self.home / ".local/state/askdo/conversations").glob("*.json"))
+
+    def project(self):
+        """Make a folder and run askdo in it from now on."""
+        folder = self.home / "project"
+        folder.mkdir()
+        self.cwd = folder
+        return folder
 
     def terminal(self, *args, replies=(), answers=()):
         """Run on a real pseudo-terminal, answering each (question, answer) in order."""
         self.server.replies[:] = replies
         pid, fd = pty.fork()
         if pid == 0:
+            if self.cwd:
+                os.chdir(self.cwd)
             os.execve(sys.executable, [sys.executable, SCRIPT, *args], self.env)
         output, position, waiting, deadline = "", 0, list(answers), time.time() + 30
         while time.time() < deadline:
@@ -181,7 +194,7 @@ class AskdoTest(unittest.TestCase):
         self.askdo("-c", "more", replies=[text("sure")])
         said = [m["content"] for m in self.server.seen[-1][0]["messages"][1:]]
         self.assertEqual(said, ["hi", "hello", "more"])
-        history = self.home / ".local/state/askdo/last.json"
+        history, = self.conversations()
         self.assertEqual(stat.S_IMODE(history.stat().st_mode), 0o600)
         self.askdo("--reset")
         self.assertFalse(history.exists())
@@ -209,6 +222,20 @@ class AskdoTest(unittest.TestCase):
     def test_piped_input(self):
         self.askdo("why?", stdin="some error", replies=[text("ok")])
         self.assertIn("some error", self.server.seen[-1][0]["messages"][-1]["content"])
+
+    def test_long_piped_input_keeps_the_end(self):
+        result = self.askdo("why?", stdin="first\n" + "x" * 900_000 + "\nthe error", replies=[text("ok")])
+        sent = self.server.seen[-1][0]["messages"][-1]["content"]
+        self.assertIn("first\n", sent)
+        self.assertTrue(sent.endswith("the error"))
+        self.assertIn("cut here", sent)
+        self.assertLess(len(sent), 64_200)
+        self.assertIn("only its start and end are used", result.stdout)
+
+    def test_empty_pipe_gives_a_hint(self):
+        self.assertIn("2>&1", self.askdo("why?", stdin="", replies=[text("ok")]).stdout)
+        self.assertIn("(empty)", self.server.seen[-1][0]["messages"][-1]["content"])
+        self.assertNotIn("2>&1", self.askdo("why?", replies=[text("ok")]).stdout)   # /dev/null is no pipe
 
     def test_open_silent_socket_does_not_hang(self):
         ours, theirs = socket.socketpair()
@@ -290,6 +317,13 @@ class AskdoTest(unittest.TestCase):
         self.askdo("-y", "x", replies=[bash("sleep 20", timeout=1), text("ok")])
         self.assertIn("timed out after 1s", self.tool_results()[0])
 
+    def test_background_program_keeps_running(self):
+        started = time.time()
+        self.askdo("-y", "x", replies=[bash(f"sleep 30 > '{self.home}/log' 2>&1 & echo $!"), text("ok")])
+        self.assertLess(time.time() - started, 15)
+        pid = int(self.tool_results()[0].split()[0])
+        os.kill(pid, 9)   # fails if it is gone
+
     def test_long_output_is_cut(self):
         self.askdo("-y", "x", replies=[bash("seq 1 20000"), text("ok")])
         self.assertLess(len(self.tool_results()[0]), 12_200)
@@ -341,6 +375,114 @@ class AskdoTest(unittest.TestCase):
         result = self.askdo("-y", "x", replies=[
             call("write", file_path=str(self.home / "f"), content="line\n" * 100), text("ok")])
         self.assertIn("40 more lines, not shown", result.stdout)
+
+    def test_enter_does_not_approve_hidden_lines(self):
+        file = self.home / "f"
+        for content, last in (("line\n" * 100 + "the end\n", "+the end"), ("x" * 400 + "tail", "xtail")):
+            write = call("write", file_path=str(file), content=content)
+            output, _ = self.terminal("x", replies=[write, text("ok")], answers=[(ASK, ""), (ASK, "n")])
+            self.assertIn("[D]isplay all", output)
+            self.assertIn(last, output)
+            self.assertFalse(file.exists())
+        self.terminal("x", replies=[write, text("ok")], answers=[(ASK, ""), (ASK, "")])
+        self.assertTrue(file.exists())
+        file.unlink()
+        self.env["ASKDO_ENTER"] = "no"
+        self.terminal("x", replies=[write, text("ok")], answers=[(ASK, "d"), (ASK, "")])
+        self.assertFalse(file.exists())
+
+    # the current directory
+
+    def reads(self, path):
+        self.askdo("x", replies=[call("read", file_path=str(path)), text("ok")])
+        return "declined" not in self.tool_results()[0]
+
+    def test_reads_in_the_current_directory_only(self):
+        outside = self.home / "outside.txt"
+        folder = self.project()
+        (folder / "sub").mkdir()
+        (folder / ".git").mkdir()
+        (self.home / "project2").mkdir()
+        for file in (outside, folder / "a.txt", folder / "sub/b.txt", folder / ".env", folder / ".git/config",
+                     folder / "server.pem", folder / "my-secrets.json", self.home / "project2/c.txt"):
+            file.write_text("x")
+        (folder / "link.txt").symlink_to(outside)
+        for path in ("a.txt", "sub/b.txt", folder / "a.txt"):
+            self.assertTrue(self.reads(path), path)
+        for path in ("../outside.txt", "link.txt", ".env", ".git/config", "server.pem", "my-secrets.json", "../project2/c.txt"):
+            self.assertFalse(self.reads(path), path)
+        self.env["ASKDO_FOLDER"] = "ask"
+        self.assertFalse(self.reads("a.txt"))
+        del self.env["ASKDO_FOLDER"]
+        for self.cwd in (self.home, "/"):
+            self.assertFalse(self.reads(outside))
+
+    def test_edit_mode(self):
+        folder = self.project()
+        def write(*flags, path="new.txt"):
+            self.askdo(*flags, "x", replies=[call("write", file_path=path, content="x"), text("ok")])
+            return (folder / path).exists()
+        self.assertFalse(write())
+        self.assertFalse(write("-e", path="../out.txt"))
+        self.assertFalse(write("-e", path=".envrc"))
+        self.assertTrue(write("-e"))
+        self.env["ASKDO_FOLDER"] = "edit"
+        self.assertTrue(write(path="two.txt"))
+        self.askdo("x", replies=[bash("touch three.txt"), text("ok")])
+        self.assertFalse((folder / "three.txt").exists())   # commands still ask
+
+    # undo
+
+    def test_undo(self):
+        old, new = self.home / "old", self.home / "new"
+        old.write_bytes(b"one\r\n")
+        self.askdo("-y", "x", replies=[
+            call("write", file_path=str(old), content="two"), call("edit", file_path=str(old), old_string="two", new_string="three"),
+            call("write", file_path=str(new), content="n"), text("ok")])
+        self.askdo("no changes", replies=[text("ok")])
+        saved, = (self.home / ".local/state/askdo/undo").glob("*")
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+        result = self.askdo("--undo")
+        self.assertIn("restored ~/old", result.stdout)
+        self.assertIn("deleted ~/new", result.stdout)
+        self.assertEqual(old.read_bytes(), b"one\r\n")
+        self.assertFalse(new.exists())
+        self.assertIn("no file changes to undo", self.askdo("--undo").stdout)
+
+    def test_undo_goes_back_one_question_at_a_time(self):
+        file = self.home / "f"
+        for content in ("one", "two"):
+            self.askdo("-y", "x", replies=[call("write", file_path=str(file), content=content), text("ok")])
+        self.askdo("--undo")
+        self.assertEqual(file.read_text(), "one")
+        self.askdo("--undo")
+        self.assertFalse(file.exists())
+
+    def test_undo_leaves_later_changes_alone(self):
+        file = self.home / "f"
+        file.write_text("old")
+        self.askdo("-y", "x", replies=[call("write", file_path=str(file), content="new"), text("ok")])
+        file.write_text("mine")
+        self.assertIn("left ~/f alone", self.askdo("--undo").stdout)
+        self.assertEqual(file.read_text(), "mine")
+        kept, = (self.home / ".local/state/askdo/undo").glob("*.skipped")
+        self.assertIn('"old": "old"', kept.read_text())
+
+    def test_undo_folder_stays_small(self):
+        folder = self.home / ".local/state/askdo/undo"
+        def write(i):
+            self.askdo("-y", "x", replies=[call("write", file_path=str(self.home / "f"), content=str(i)), text("ok")])
+        for i in range(12):
+            write(i)
+        self.assertEqual(len(list(folder.iterdir())), 10)
+        for name in ("a.json", "b.skipped"):
+            (folder / name).write_text("x" * 15_000_000)
+        write("new")   # 30 MB is too much, so the older big file and all before it go
+        self.assertEqual(len(list(folder.iterdir())), 2)
+        for file in folder.iterdir():
+            os.utime(file, (1, 1))
+        self.askdo("no changes", replies=[text("ok")])
+        self.assertEqual(list(folder.iterdir()), [])
 
     def test_file_changed_while_asking_is_not_overwritten(self):
         file = self.home / "f"
@@ -695,7 +837,7 @@ class AskdoTest(unittest.TestCase):
         said = [m["content"] for m in self.server.seen[-1][0]["messages"][1:]]
         self.assertEqual(said, ["what's a * file?", "one", "and (this)?"])
         output, _ = self.terminal("-c", replies=[text("three")], answers=[("> ", "more"), ("> ", "")])
-        self.assertIn('continuing "and (this)?" (just now)', output)
+        self.assertIn('continuing "what\'s a * file?" (just now, 2 questions)', output)
         self.assertEqual(len(self.server.seen[-1][0]["messages"]), 6)
 
     def test_prompt_survives_an_error(self):
@@ -719,6 +861,120 @@ class AskdoTest(unittest.TestCase):
         result = self.askdo()
         self.assertEqual(result.returncode, 2)
         self.assertIn("usage:", result.stdout)
+
+    # conversations
+
+    def test_list_picks_an_older_conversation(self):
+        for i in range(12):
+            self.askdo(f"question {i}", replies=[text("ok")])
+        self.assertEqual(len(self.conversations()), 10)
+        output, _ = self.terminal("-l", "more", replies=[text("ok")], answers=[("which one", "11"), ("which one", "3")])
+        self.assertIn(' 1 "question 11" (just now)', output)
+        self.assertNotIn('"question 1"', output)
+        self.assertEqual(self.server.seen[-1][0]["messages"][1]["content"], "question 9")
+        self.askdo("-c", "again", replies=[text("ok")])   # it is the newest one now
+        self.assertEqual(self.server.seen[-1][0]["messages"][1]["content"], "question 9")
+        count = len(self.server.seen)
+        self.terminal("--sessions", "more", answers=[("which one", "")])
+        self.assertEqual(len(self.server.seen), count)
+
+    def test_continue_prefers_this_terminal(self):
+        def asked():
+            return [m["content"] for m in self.server.seen[-1][0]["messages"] if m["role"] == "user"]
+        self.server.replies[:] = [text("ok")] * 9
+        run = f'"{sys.executable}" "{SCRIPT}"'
+        # Everything one shell runs shares a session, as in a terminal. self.askdo is a new one each time.
+        shell = subprocess.Popen(["sh", "-c", f"{run} here </dev/null; echo ready; read _; {run} -c more </dev/null; echo ready; "
+                                              f"read _; {run} -c again </dev/null"],
+                                 env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, start_new_session=True)
+        self.addCleanup(shell.stdout.close)
+        def until_ready():
+            return "".join(iter(shell.stdout.readline, "ready\n"))
+        until_ready()
+        self.askdo("elsewhere", replies=[text("ok")] * 9)
+        shell.stdin.write("\n")
+        shell.stdin.flush()
+        self.assertNotIn("another terminal", until_ready())
+        self.assertEqual(asked(), ["here", "more"])
+        # A new terminal gets the newest one, which then belongs to it.
+        result = self.askdo("-c", "moved", replies=[text("ok")] * 9)
+        self.assertIn('"here" (just now, 2 questions) from another terminal', result.stdout)
+        self.assertEqual(asked(), ["here", "more", "moved"])
+        self.assertEqual(len(self.conversations()), 2)
+        shell.communicate("\n", timeout=20)
+        self.assertEqual(asked(), ["here", "more", "moved", "again"])
+
+    def test_conversation_from_an_older_version(self):
+        old = self.home / ".local/state/askdo/last.json"
+        old.parent.mkdir(parents=True)
+        old.write_text(json.dumps([{"role": "system", "content": "s"}, {"role": "user", "content": "before"},
+                                   {"role": "assistant", "content": "yes"}]))
+        (old.parent / "conversations").mkdir()
+        (old.parent / "conversations/1.json").write_text("{broken")
+        self.assertIn('continuing "before"', self.askdo("-c", "x", replies=[text("ok")]).stdout)
+        self.askdo("-r")
+        self.assertFalse(old.exists())
+
+    def test_long_conversation_is_shortened(self):
+        self.askdo("-y", "x", replies=[bash("seq 1 20000")] * 12 + [text("ok")])
+        self.assertTrue(all(len(r) > 11_000 for r in self.tool_results()))
+        self.assertIn("older output in it was shortened", self.askdo("-c", "y", replies=[text("ok")]).stdout)
+        sizes = [len(r) for r in self.tool_results()]
+        self.assertLess(max(sizes[:8]), 800)
+        self.assertGreater(min(sizes[8:]), 11_000)
+
+    # why
+
+    def test_why_runs_the_last_command_again(self):
+        self.env["ASKDO_LAST"] = "\t echo broken >&2; echo [$ASKDO_LAST]; exit 7\n"
+        output, _ = self.terminal("--why", replies=[text("because")], answers=[("run it again?", "y")])
+        self.assertIn("because", output)
+        sent = self.server.seen[-1][0]["messages"][-1]["content"]
+        for part in ("$ echo broken", "\nbroken\n[]\n", "[exit code 7]"):
+            self.assertIn(part, sent)
+
+    def test_why_runs_nothing_without_a_yes(self):
+        mark = self.home / "ran"
+        self.env["ASKDO_LAST"] = f"touch '{mark}'"
+        self.assertIn("nothing was run", self.terminal("--why", answers=[("run it again?", "n")])[0])
+        self.assertIn("no terminal", self.askdo("--why").stdout)
+        self.assertFalse(mark.exists())
+        self.assertEqual(self.server.seen, [])
+
+    def test_why_takes_a_command(self):
+        self.askdo("--why", "echo", "given", replies=[text("ok")])
+        self.assertIn("$ echo given\ngiven\n", self.server.seen[-1][0]["messages"][-1]["content"])
+        self.env["ASKDO_LAST"] = "askdo hello"
+        self.terminal("--why", replies=[text("ok")], answers=[("Which command", "echo typed")])
+        self.assertIn("$ echo typed\ntyped\n", self.server.seen[-1][0]["messages"][-1]["content"])
+
+    @unittest.skipUnless(shutil.which("zsh"), "needs zsh")
+    def test_why_through_the_real_alias(self):
+        tools = self.home / "bin"
+        tools.mkdir()
+        (tools / "askdo").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{SCRIPT}" "$@"\n')
+        (tools / "askdo").chmod(0o755)
+        self.env["SHELL"] = "/bin/zsh"
+        self.askdo("--alias")
+        self.server.replies[:] = [text("explained")]
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvpe("zsh", ["zsh", "-i"], {**self.env, "PATH": f"{tools}:{self.env['PATH']}"})
+        output, waiting, deadline = "", ["echo oops-$((40+2)); false\n", "askdo --why\n"], time.time() + 20
+        os.write(fd, b"PS1='ready> '\n")
+        while time.time() < deadline and "explained" not in output:
+            if select.select([fd], [], [], 0.5)[0]:
+                output += os.read(fd, 4096).decode(errors="replace")
+            elif waiting:
+                os.write(fd, waiting.pop(0).encode())
+            elif output.endswith("command: "):
+                os.write(fd, b"y\n")
+        os.kill(pid, 9)
+        os.close(fd)
+        os.waitpid(pid, 0)
+        self.assertIn("explained", output)
+        self.assertIn("$ echo oops-$((40+2)); false\noops-42\n", self.server.seen[-1][0]["messages"][-1]["content"])
 
     # context, reset, handoff, alias
 
@@ -783,7 +1039,14 @@ class AskdoTest(unittest.TestCase):
         self.askdo("--alias")
         saved = rc.read_text()
         self.assertTrue(saved.startswith("export A=1\n"))
-        self.assertEqual(saved.count("alias askdo='noglob askdo'"), 1)
+        self.assertEqual(saved.count("alias askdo='ASKDO_LAST=$(fc -ln -1) noglob askdo'"), 1)
+
+    def test_old_alias_is_updated(self):
+        rc = self.home / ".zshrc"
+        self.env["SHELL"] = "/bin/zsh"
+        rc.write_bytes(b"# \xff\nalias askdo='noglob askdo'\nexport A=1\n")
+        self.assertIn("updated", self.askdo("--alias").stdout)
+        self.assertEqual(rc.read_bytes(), b"# \xff\nalias askdo='ASKDO_LAST=$(fc -ln -1) noglob askdo'\nexport A=1\n")
 
     def test_setup_asks_before_adding_the_alias(self):
         self.bare_env()

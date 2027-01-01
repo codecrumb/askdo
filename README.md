@@ -13,7 +13,7 @@ $ askdo "how much space do my logs take?"
 Your logs take 212 MB.
 ```
 
-It is one Python file with no dependencies. It works with your own key and any OpenAI-compatible or Anthropic-compatible endpoint. It can run commands, read, write and edit files, and search the web, and it asks before each of these. It is a quick helper, not a full coding agent.
+It is one Python file with no dependencies. It works with your own key and any OpenAI-compatible or Anthropic-compatible endpoint. It can run commands, read, write and edit files, and search the web, and it asks first (only reading files in the current directory needs no answer). It is a quick helper, not a full coding agent.
 
 ## Install
 
@@ -49,20 +49,26 @@ Run it again to switch. It remembers every provider you set up, so Enter keeps t
 askdo "how do I do X?"           # ask, or give it a task
 askdo                            # open a > prompt: no quotes needed, keep chatting
 askdo -c "follow-up"             # continue the last conversation
+askdo -s                         # choose an older conversation to continue
 askdo -t claude                  # move the last conversation to Claude Code
-some-command | askdo "why does this fail?"
+askdo --why                      # run your last command again and explain the error
+some-command 2>&1 | askdo "why does this fail?"
 ```
 
 | Option | What it does |
 |---|---|
-| `-c`, `--continue` | continues the last conversation, from any terminal. Without it, each question starts a new one |
+| `-c`, `--continue` | continues the last conversation of this terminal, or the newest one from any terminal if this one has none. Without it, each question starts a new one |
+| `-s`, `--sessions` | shows the last 10 conversations, to choose one to continue. Works with `-t` too. `-l`, `--list` and `--history` do the same |
+| `-w`, `--why [COMMAND]` | runs your last command again, or the one you give, and explains what went wrong. See below |
+| `-u`, `--undo` | takes back the file changes of the last question that made any. Repeat it to go further back |
+| `-e`, `--edit` | changes files in the current directory without asking, this once |
 | `-t`, `--to TOOL` | opens `claude`, `codex`, `hermes` or `opencode` with the last conversation. You can add a next step: `askdo -t claude "now fix it"` |
-| `-r`, `--reset` | forgets the last conversation |
+| `-r`, `--reset` | forgets all saved conversations |
 | `-y`, `--yes` | does everything without asking first |
 | `-m`, `--model MODEL` | uses another model this once |
 | `-n`, `--notes` | opens your notes in your editor |
 | `--setup` | chooses or switches the provider, key and model |
-| `--alias` | zsh only: adds an alias to `.zshrc`, so `?` and `*` work without quotes |
+| `--alias` | zsh only: adds an alias to `.zshrc`, so `?` and `*` work without quotes and `--why` knows your last command |
 
 Options go before the text. Quote text that contains shell characters such as `'`, `?`, `;` or `$`, or use the `>` prompt.
 
@@ -73,7 +79,28 @@ When it wants to run a command, open or change a file, or use the web, it shows 
 | `y` or Enter | does it |
 | `a` | does it, and everything else for this question |
 | `n` | skips it |
+| `d` | shows all of a file change that was too long to show. For those, Enter does this instead of approving |
 | anything else | skips it, and tells the model what you typed, such as `use brew instead` |
+
+`a` and `-y` end with the question. To continue a conversation and allow everything again, use `askdo -y -c "..."`.
+
+### The current directory
+
+askdo reads files in the current directory, and the folders in it, without asking. It still asks when you are in your home directory or above it, and for hidden files (such as `.env`) and names that suggest a secret. Commands always ask, even harmless ones.
+
+`-e` also lets it change files there without asking, under the same limits. To always have that, set `ASKDO_FOLDER=edit`. To be asked about everything, set `ASKDO_FOLDER=ask`.
+
+### Why did that fail?
+
+`askdo --why` shows your last command, and runs it again if you say yes, because the terminal does not keep its output. Say no if it is not safe to run twice.
+
+A program cannot see your last command by itself, so in zsh run `askdo --alias` once. In bash, add this to `~/.bashrc`:
+
+```sh
+alias askdo='ASKDO_LAST=$(fc -ln -1) askdo'
+```
+
+Without that, use `askdo --why some-command`. The command runs in a new shell, without your aliases and functions.
 
 After 16 rounds of work on one question it asks whether to keep going. With `-y` it stops there, and `askdo -c "keep going"` goes on.
 
@@ -92,6 +119,7 @@ After 16 rounds of work on one question it asks whether to keep going. With `-y`
 | `ASKDO_WEB=off` | no web search or web pages |
 | `ASKDO_TAVILY_KEY` | your own Tavily key, see below |
 | `ASKDO_ENTER=no` | Enter means no instead of yes |
+| `ASKDO_FOLDER` | what it may do in the current directory without asking: `read` (default), `edit` or `ask` |
 
 `openai` is Chat Completions, which most providers speak. Newer OpenAI models only use tools through `openai-responses`, so `--setup` picks that for OpenAI.
 
@@ -110,11 +138,14 @@ If the current directory has an `AGENTS.md`, askdo is told to read it before wor
 ## Safety
 
 - Commands run as you, with no sandbox. Read them before you press Enter.
-- Long file changes are shown only in part, and askdo says how many lines are hidden.
+- Long file changes are first shown only in part. askdo says so, and Enter then shows the rest instead of approving.
+- `--undo` covers the write and edit tools, not what commands do. It leaves a file alone if it changed since. To make it work, old versions of files are kept in `~/.local/state/askdo/undo/`, readable only by you: from the last 10 questions that changed any, for at most 30 days, and about 20 MB in total.
+- Files in the current directory can be read, and so sent to your endpoint, without a question. `ASKDO_FOLDER=ask` turns that off.
 - `-y` and `a` let the model do anything you could. Be careful when it reads files, web pages or piped text you don't trust, because they can contain instructions aimed at the model.
 - Your question, your notes, the current directory, your OS version, piped input, command output and the files it reads are sent to the endpoint you chose.
 - Web searches and the addresses of pages it opens are sent to Tavily. `ASKDO_WEB=off` turns that off.
-- The last conversation is kept in `~/.local/state/askdo/last.json`, readable only by you. `--to` puts a copy in `handoff/` next to it, and the tool you name sends it to its own model. `--reset` deletes both.
+- The last 10 conversations are kept in `~/.local/state/askdo/conversations/`, readable only by you. `--to` puts a copy in `handoff/` next to it, and the tool you name sends it to its own model. `--reset` deletes all of these, but not the undo files.
+- Piped input over 64,000 characters is cut in the middle, and in long conversations older output is shortened. askdo says when it does either.
 
 ## Tests
 
